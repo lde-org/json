@@ -107,7 +107,14 @@ ffi.cdef [[
 local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])")
 local sep  = string.sub(package.config, 1, 1)
 local libName = sep == "\\" and "yyjson.dll" or (jit.os == "OSX" and "libyyjson.dylib" or "libyyjson.so")
-local lib = ffi.load(here .. libName)
+-- From a directory the library sits beside this file. In a bundle the module has no directory, and
+-- the bundle has written its native libraries out under `.lde-native` on package.cpath; in an APK
+-- neither applies, and the loader finds the library by name in the app's native library directory.
+local libStem = libName:match("^(.+)%.[^.]+$") or libName
+local libPath = here ~= nil and here .. libName
+	or package.searchpath("json/" .. libStem, package.cpath)
+	or libName
+local lib = ffi.load(libPath) --[[@as json.Native]]
 
 local cast       = ffi.cast
 local valPtr     = ffi.typeof("yyjson_val*")
