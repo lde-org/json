@@ -104,7 +104,7 @@ ffi.cdef [[
   yyjson_mut_val *shim_mut_obj_iter_next_key(yyjson_mut_val *key);
 ]]
 
-local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])") or ""
+local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])")
 local sep  = string.sub(package.config, 1, 1)
 local libName = sep == "\\" and "yyjson.dll" or (jit.os == "OSX" and "libyyjson.dylib" or "libyyjson.so")
 local lib = ffi.load(here .. libName)
