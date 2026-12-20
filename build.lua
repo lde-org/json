@@ -141,7 +141,12 @@ end
 
 build:cc(args)
 
-if not isWindows then
+-- Strip only for a native build. `strip` on PATH is the host's and rejects a
+-- cross-compiled object ("Unable to recognise the architecture"); build.target
+-- is the target triple, jit.arch the host's.
+local hostArch = jit.arch == "arm64" and "aarch64" or jit.arch == "x64" and "x86_64" or jit.arch
+local targetArch = (build.target or ""):match("^([^-]+)")
+if not isWindows and targetArch == hostArch then
 	local stripFlags = isMac and "-x" or "--strip-unneeded"
 	build:sh('strip ' .. stripFlags .. ' "' .. build.outDir .. '/' .. libName .. '"')
 end
