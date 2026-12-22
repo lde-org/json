@@ -5,6 +5,10 @@
 --       ask for it with :unpack(), so scraping a few fields out of a large
 --       document stays cheap.
 --
+--   json.stream(path, key) -> json.Stream
+--       The elements of one array in a file, one at a time, without the rest of
+--       the file ever being in memory.
+--
 --   json.encode(value) -> string
 --       Accepts plain Lua data or any handle from json.decode / json.edit.
 --       Lua tables carry no order of their own, so an object's keys are written
@@ -102,6 +106,13 @@ ffi.cdef [[
   yyjson_mut_val *shim_mut_obj_iter_init(yyjson_mut_val *obj);
   yyjson_mut_val *shim_mut_obj_iter_next(yyjson_mut_val *key);
   yyjson_mut_val *shim_mut_obj_iter_next_key(yyjson_mut_val *key);
+
+  typedef struct shim_stream shim_stream;
+  shim_stream *shim_stream_open(const char *path, size_t window);
+  void shim_stream_close(shim_stream *stream);
+  int shim_stream_peek(shim_stream *stream);
+  void shim_stream_skip(shim_stream *stream);
+  yyjson_doc *shim_stream_value(shim_stream *stream, yyjson_read_flag flags, yyjson_read_err *err);
 ]]
 
 local here = debug.getinfo(1, "S").source:sub(2):match("(.*[/\\])")
@@ -248,7 +259,7 @@ local MISSING = setmetatable({
 })
 MISSING.__json = MISSING
 
-local Value, Document, EditValue, EditDocument
+local Value, Document, Stream, EditValue, EditDocument
 
 ---@param value json.Value|json.edit.Value|json.Document
 ---@return any
@@ -706,6 +717,25 @@ end
 ---@return any
 function Value:unpack() return unpackNode(handleJson(self)) end
 
+--- Copy the fields of an object that `slots` names into `out`, each at the slot
+--- it names: a record as an array, without the table of its names in between.
+--- Fields `slots` does not name are passed over.
+---@param slots table<string, string|integer>
+---@param out table<string|integer, json.Data>
+---@return table<string|integer, json.Data> out
+function Value:pick(slots, out)
+	local node = handleJson(self)
+	if getType(node) ~= TY_OBJ then error("json: pick needs an object", 2) end
+	local key = node + 1
+	for _ = 1, getLen(node) do
+		local value = key + 1
+		local slot = slots[readString(key)]
+		if slot ~= nil then out[slot] = unpackNode(value) end
+		key = stepChild(value)
+	end
+	return out
+end
+
 -- ── read documents ────────────────────────────────────────────────────────────
 
 ---@class json.Document
@@ -758,6 +788,138 @@ function Document:free()
 end
 
 Document.__gc = Document.free
+
+-- ── read streams ──────────────────────────────────────────────────────────────
+
+-- What a stream keeps of its file: enough for a few hundred records, and little
+-- enough that reading a large file costs nothing to speak of.
+local STREAM_WINDOW = 64 * 1024
+
+local BYTE_COMMA, BYTE_COLON, BYTE_QUOTE = 44, 58, 34
+local BYTE_ARRAY, BYTE_ARRAY_END = 91, 93
+local BYTE_OBJECT, BYTE_OBJECT_END = 123, 125
+
+--- The elements of one array of the object a file holds, read one at a time.
+---@class json.Stream
+---@field fields table<string, json.Data> The fields the file has before the array, unpacked
+---@field ptr any shim_stream* or nil once closed
+---@field doc json.Document The element being read
+---@field value json.Value
+---@field first boolean
+Stream = {}
+Stream.__index = Stream
+
+---@param self json.Stream
+---@param message string
+local function streamFail(self, message)
+	self:close()
+	error("json: " .. message, 0)
+end
+
+--- Parse the next value into the stream's one document, freeing the last one.
+---@param self json.Stream
+---@return json.Value
+local function streamValue(self)
+	local doc, value = self.doc, self.value
+	doc:free()
+	local ptr = lib.shim_stream_value(self.ptr, READ_ALLOW_INF_AND_NAN, readErrBuf)
+	if ptr == nil then streamFail(self, (readError(readErrBuf, false):gsub("^json: ", ""))) end
+	rawset(doc, "__json", ptr)
+	rawset(value, "__json", ptr.root)
+	return value
+end
+
+--- Read the fields up to the array under `key`, or to the end of the object.
+---@param self json.Stream
+---@param key string?
+---@return boolean found
+local function streamFields(self, key)
+	while true do
+		local byte = lib.shim_stream_peek(self.ptr)
+		if byte == BYTE_OBJECT_END then
+			lib.shim_stream_skip(self.ptr)
+			if lib.shim_stream_peek(self.ptr) ~= -1 then streamFail(self, "unexpected text after the document") end
+			return false
+		end
+		if not self.first then
+			if byte ~= BYTE_COMMA then streamFail(self, "expected a comma or the end of the object") end
+			lib.shim_stream_skip(self.ptr)
+			byte = lib.shim_stream_peek(self.ptr)
+		end
+		self.first = false
+		if byte ~= BYTE_QUOTE then streamFail(self, "expected a key") end
+		local name = tostring(streamValue(self):val())
+		if lib.shim_stream_peek(self.ptr) ~= BYTE_COLON then streamFail(self, "expected a colon") end
+		lib.shim_stream_skip(self.ptr)
+		if name == key and lib.shim_stream_peek(self.ptr) == BYTE_ARRAY then
+			lib.shim_stream_skip(self.ptr)
+			return true
+		end
+		local value = streamValue(self)
+		if key ~= nil then self.fields[name] = value:unpack() end
+	end
+end
+
+--- Open a file holding an object and read up to the array under `key`: what
+--- comes before it is in `fields`, and `next` gives its elements. Nil when the
+--- object has no such array. Strict JSON only; raises when the file cannot be
+--- read or is not JSON.
+---@param path string
+---@param key string
+---@return json.Stream?
+function Stream.open(path, key)
+	local ptr = lib.shim_stream_open(path, STREAM_WINDOW)
+	if ptr == nil then error("json: cannot open " .. path, 2) end
+	local doc = setmetatable({}, Document)
+	local self = setmetatable({
+		ptr = ffi.gc(ptr, lib.shim_stream_close),
+		fields = {},
+		doc = doc,
+		value = newValue(nil, doc),
+		first = true
+	}, Stream)
+	if lib.shim_stream_peek(ptr) ~= BYTE_OBJECT then streamFail(self, "expected an object") end
+	lib.shim_stream_skip(ptr)
+	if not streamFields(self, key) then
+		self:close()
+		return nil
+	end
+	self.first = true
+	return self
+end
+
+--- The next element, or nil after the last. It is one handle, pointed at each
+--- element in turn: unpack what is wanted of it before asking for the next.
+--- Raises when the file stops being JSON, before the array's end or after it.
+---@return json.Value?
+function Stream:next()
+	local ptr = self.ptr
+	if ptr == nil then return nil end
+	local byte = lib.shim_stream_peek(ptr)
+	if byte == BYTE_ARRAY_END then
+		lib.shim_stream_skip(ptr)
+		self.first = false
+		streamFields(self, nil)
+		self:close()
+		return nil
+	end
+	if not self.first then
+		if byte ~= BYTE_COMMA then streamFail(self, "expected a comma or the end of the array") end
+		lib.shim_stream_skip(ptr)
+	end
+	self.first = false
+	return streamValue(self)
+end
+
+--- Let go of the file and the last element. Reading to the end does it too.
+function Stream:close()
+	local ptr = self.ptr
+	if ptr == nil then return end
+	self.ptr = nil
+	self.doc:free()
+	ffi.gc(ptr, nil)
+	lib.shim_stream_close(ptr)
+end
 
 -- ── edit path ─────────────────────────────────────────────────────────────────
 
@@ -1092,6 +1254,12 @@ end
 ---@return json.Value
 function json.decodeFile(path, opts) return Document.open(path, opts):root() end
 
+--- Read the array under `key` of the object a file holds, an element at a time.
+---@param path string
+---@param key string
+---@return json.Stream?
+function json.stream(path, key) return Stream.open(path, key) end
+
 --- Serialize plain Lua data, or any handle from json.decode / json.edit.
 ---@param value json.Data|json.edit.Value
 ---@param opts? json.EncodeOptions
@@ -1114,6 +1282,7 @@ json.version = ("%d.%d.%d"):format(
 
 json.Value = Value
 json.Document = Document
+json.Stream = Stream
 
 ---@class json.edit
 ---@field Value json.EditValue

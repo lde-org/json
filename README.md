@@ -35,6 +35,19 @@ for i, value in array:children() do ... end   -- (index, value) for arrays
 all, and `json.Document.parse` / `json.Document.open` expose the document itself
 (`:encode`, `:stats`, `:free`).
 
+For one long array in a file, `json.stream(path, key)` reads an element at a time
+and never holds the rest:
+
+```lua
+local stream = json.stream("library.json", "tracks")   -- nil when there is no such array
+print(stream.fields.version)                           -- the fields before the array
+local track = stream:next()
+while track do
+  print(track:get("title"):val())                      -- valid until the next :next()
+  track = stream:next()
+end
+```
+
 Call `:unpack()` when you want real Lua tables:
 
 ```lua
@@ -77,13 +90,14 @@ lookup yields an inert handle that raises when used, so chains read naturally.
 |---|---|
 | `json.decode(src[, opts])` | lazy `json.Value` from a string |
 | `json.decodeFile(path[, opts])` | lazy `json.Value` from a file |
+| `json.stream(path, key)` | the elements of one array in a file, one at a time |
 | `json.encode(value[, opts])` | Lua data or any handle to a JSON string |
 | `json.Document.parse/open` | the document behind a value |
 | `json.edit.parse/open` | editable `json.edit.Document` |
 | `json.null` | the JSON null sentinel |
 
 Value handles: `type`, `is`, `size`, `get`, `val`, `children`, `keys`, `values`,
-`unpack` — plus `set`, `add`, `append`, `insert`, `remove` on edit handles.
+`unpack`, `pick` — plus `set`, `add`, `append`, `insert`, `remove` on edit handles.
 
 Read options: `{ json5 = false }` for strict JSON.
 Write options: `{ indent, escapeUnicode, escapeSlashes, newlineAtEnd, infNan }`.

@@ -388,3 +388,91 @@ test.it("edit.save can target another path", function()
 	test.equal(json.decodeFile(path):get("a"):val(), 1)
 	os.remove(path)
 end)
+
+-- streams
+
+---@param text string
+---@param run fun(path: string)
+local function withFile(text, run)
+	local path = os.tmpname()
+	local file = assert(io.open(path, "wb"))
+	file:write(text)
+	file:close()
+	local ok, err = pcall(run, path)
+	os.remove(path)
+	if not ok then error(err, 0) end
+end
+
+--- Every element of an array as `stream` gives them, and as the whole document does.
+---@param text string
+---@param key string
+local function agrees(text, key)
+	withFile(text, function(path)
+		local stream = assert(json.stream(path, key))
+		local got = {}
+		local value = stream:next()
+		while value ~= nil do
+			got[#got + 1] = json.encode(value)
+			value = stream:next()
+		end
+		local expected = {}
+		for index, item in json.decode(text):get(key):children() do expected[index] = json.encode(item) end
+		test.equal(#got, #expected)
+		for index = 1, #expected do test.equal(got[index], expected[index]) end
+	end)
+end
+
+test.it("streams an array's elements as the whole document has them", function()
+	agrees('{"items":[]}', "items")
+	agrees('{"items":[1,-2.5,true,null,"a","",[],{},[[1],{"a":[2]}]]}', "items")
+	agrees(' {\n "v" : {"items":[9]} , "items" : [ "]" , "\\"," , "\\\\" , { "}" : "[{" } ] , "after" : [1] }\n', "items")
+
+	-- Elements of every length, so that a string, an escape and a bracket each fall across the end
+	-- of what the stream has read, and one element longer than that.
+	local parts = {}
+	for index = 1, 3000 do parts[index] = json.encode({ id = index, text = ("\\\"]}"):rep(index % 23) }) end
+	parts[#parts + 1] = json.encode(("x\\"):rep(100000))
+	parts[#parts + 1] = "7"
+	agrees('{"items":[' .. table.concat(parts, ",") .. "]}", "items")
+end)
+
+test.it("gives the fields before a streamed array, and nil without one", function()
+	withFile('{"version":7,"root":"/m","tracks":[1],"more":2}', function(path)
+		local stream = assert(json.stream(path, "tracks"))
+		test.equal(stream.fields.version, 7)
+		test.equal(stream.fields.root, "/m")
+		test.equal(assert(stream:next()):val(), 1)
+		test.equal(stream:next(), nil)
+		test.equal(stream:next(), nil)
+		test.equal(json.stream(path, "absent"), nil)
+		test.equal(json.stream(path, "root"), nil)
+	end)
+end)
+
+test.it("raises when a streamed file is cut short or malformed", function()
+	for _, text in ipairs({
+		'{"items":[1,2', '{"items":[1,2]', '{"items":[1 2]}', '{"items":[{"a":1]}', '{"items":["a]}',
+		'{"items":[1,2]} x', '{"items":[1,,2]}', '{"items":[1,]}', '{"items":[1]"b":2}', '{"items":["a\\'
+	}) do
+		withFile(text, function(path)
+			test.errors(function()
+				local stream = assert(json.stream(path, "items"))
+				while stream:next() ~= nil do end
+			end)
+		end)
+	end
+	withFile("[1]", function(path) test.errors(function() json.stream(path, "items") end) end)
+	withFile("", function(path) test.errors(function() json.stream(path, "items") end) end)
+	test.errors(function() json.stream("/nonexistent/file.json", "items") end)
+end)
+
+test.it("picks an object's fields into the slots given for them", function()
+	---@type table<string|integer, json.Data>
+	local out = { "old", "kept" }
+	json.decode('{"b":2,"skipped":[1,2],"a":"x","c":{"d":1}}'):pick({ a = 1, b = 3, c = 4 }, out)
+	test.equal(out[1], "x")
+	test.equal(out[2], "kept")
+	test.equal(out[3], 2)
+	test.equal(json.encode(out[4]), '{"d":1}')
+	test.errors(function() json.decode("[1]"):pick({}, {}) end)
+end)

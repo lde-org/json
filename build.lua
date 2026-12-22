@@ -35,6 +35,8 @@ end
 -- inline in yyjson.h, so they would otherwise be unavailable from Lua.
 local shim = [==[
 #include "yyjson.h"
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* yyjson's mutable API is `static inline` in yyjson.h, so none of it is
@@ -118,6 +120,129 @@ yyjson_mut_val *shim_mut_obj_iter_next(yyjson_mut_val *key) {
 
 yyjson_mut_val *shim_mut_obj_iter_next_key(yyjson_mut_val *key) {
     return key ? key->next->next : NULL;
+}
+
+/* ---- streams ----
+   A file read a value at a time. The window holds the bytes from the read
+   position on, and grows only for a value longer than it: what is in memory is
+   one value's text and tree, not the file's. The Lua side walks the brackets,
+   commas and colons between values with peek and skip. */
+
+typedef struct shim_stream {
+    FILE *file;
+    char *text;
+    size_t size;
+    size_t at;
+    size_t end;
+} shim_stream;
+
+shim_stream *shim_stream_open(const char *path, size_t window) {
+    FILE *file = fopen(path, "rb");
+    if (file == NULL) return NULL;
+    /* The window is the buffer: stdio's own would be a second copy of it. */
+    setvbuf(file, NULL, _IONBF, 0);
+    shim_stream *stream = (shim_stream *)calloc(1, sizeof(shim_stream));
+    char *text = (char *)malloc(window);
+    if (stream == NULL || text == NULL) {
+        free(stream);
+        free(text);
+        fclose(file);
+        return NULL;
+    }
+    stream->file = file;
+    stream->text = text;
+    stream->size = window;
+    return stream;
+}
+
+void shim_stream_close(shim_stream *stream) {
+    fclose(stream->file);
+    free(stream->text);
+    free(stream);
+}
+
+/* Reads more of the file after what is unread. 0 at its end, or with no memory
+   for a value longer than the window. */
+static int stream_fill(shim_stream *stream) {
+    if (stream->at > 0) {
+        memmove(stream->text, stream->text + stream->at, stream->end - stream->at);
+        stream->end -= stream->at;
+        stream->at = 0;
+    }
+    if (stream->end == stream->size) {
+        char *text = (char *)realloc(stream->text, stream->size * 2);
+        if (text == NULL) return 0;
+        stream->text = text;
+        stream->size *= 2;
+    }
+    size_t got = fread(stream->text + stream->end, 1, stream->size - stream->end, stream->file);
+    stream->end += got;
+    return got > 0;
+}
+
+static int is_space(char c) { return c == ' ' || c == '\n' || c == '\r' || c == '\t'; }
+
+/* The next byte that is not white space, left unread, or -1 at the end. */
+int shim_stream_peek(shim_stream *stream) {
+    for (;;) {
+        while (stream->at < stream->end) {
+            char c = stream->text[stream->at];
+            if (!is_space(c)) return (unsigned char)c;
+            stream->at++;
+        }
+        if (!stream_fill(stream)) return -1;
+    }
+}
+
+void shim_stream_skip(shim_stream *stream) { stream->at++; }
+
+/* Parses the value the stream is at and moves past it. Where it ends is found
+   by its brackets and quotes alone; whether it is well formed is the parser's
+   to say. */
+yyjson_doc *shim_stream_value(shim_stream *stream, yyjson_read_flag flags, yyjson_read_err *err) {
+    size_t length = 0;
+    size_t depth = 0;
+    int quoted = 0;
+    int ended = 0;
+    shim_stream_peek(stream);
+    while (!ended) {
+        if (stream->at + length >= stream->end) {
+            if (stream_fill(stream)) continue;
+            break;
+        }
+        char c = stream->text[stream->at + length];
+        if (quoted) {
+            if (c == '\\') {
+                /* The escaped byte may be in the part of the file still to be read. */
+                if (stream->at + length + 1 >= stream->end && !stream_fill(stream)) break;
+                length += 2;
+                continue;
+            }
+            length++;
+            if (c == '"') {
+                quoted = 0;
+                ended = depth == 0;
+            }
+        } else if (c == '"') {
+            quoted = 1;
+            length++;
+        } else if (c == '{' || c == '[') {
+            depth++;
+            length++;
+        } else if (c == '}' || c == ']') {
+            if (depth == 0) break;
+            depth--;
+            length++;
+            ended = depth == 0;
+        } else if (depth == 0 && (c == ',' || c == ':' || is_space(c))) {
+            break;
+        } else {
+            length++;
+        }
+    }
+    yyjson_doc *doc = yyjson_read_opts(stream->text + stream->at, length, flags, NULL, err);
+    stream->at += length;
+    return doc;
 }
 ]==]
 build:write(srcDir .. "/shim.c", shim)
