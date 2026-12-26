@@ -31,6 +31,7 @@ jobs:
               uses: lde-org/setup-lde@master
               with:
                   version: nightly
+                  toolchain: true
                   platform: ${{ matrix.android && 'Android' || '' }}
 
             - name: Run tests

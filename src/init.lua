@@ -1209,6 +1209,14 @@ function EditDocument:encode(opts)
 	return writeCString(lib.yyjson_mut_write_opts, self:docPtr(), opts)
 end
 
+-- os.rename replaces a file everywhere but on Windows.
+local moveOver = os.rename ---@type fun(from: string, to: string): boolean?
+if jit.os == "Windows" then
+	ffi.cdef([[int json_move_file(const char *from, const char *to, uint32_t flags) __asm__("MoveFileExA");]])
+	local MOVEFILE_REPLACE_EXISTING = 1
+	moveOver = function(from, to) return ffi.C.json_move_file(from, to, MOVEFILE_REPLACE_EXISTING) ~= 0 end
+end
+
 --- Write the document back to its file through a temp file, so a crash mid-write
 --- cannot truncate the original.
 ---@param path? string Defaults to the path given to json.edit.open.
@@ -1221,7 +1229,7 @@ function EditDocument:save(path, opts)
 	if file == nil then error("json: cannot write " .. tmp, 2) end
 	file:write(self:encode(opts))
 	file:close()
-	if not os.rename(tmp, path) then
+	if not moveOver(tmp, path) then
 		os.remove(tmp)
 		error("json: cannot replace " .. path, 2)
 	end
