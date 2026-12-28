@@ -6,7 +6,7 @@ local build = require("lde-build")
 
 local isWindows = jit.os == "Windows"
 local isMac     = jit.os == "OSX"
-local libName   = isWindows and "yyjson.dll" or (isMac and "libyyjson.dylib" or "libyyjson.so")
+local libName   = isWindows and "libyyjson.dll" or (isMac and "libyyjson.dylib" or "libyyjson.so")
 
 local srcDir   = "yyjson"
 local tarball  = "yyjson-0.12.0.tar.gz"
